@@ -649,6 +649,25 @@ export function deliveryStatusEvent({ key, update, receipt, isOwnSend }) {
   return event;
 }
 
+/**
+ * ACK for a top-level <status> stanza — contacts' status updates that WhatsApp now delivers to a
+ * growing set of accounts outside `<message from="status@broadcast">`. Baileys 7.x registers no
+ * CB:status handler, so the stanza is never acked: the server withholds new inbound messages on
+ * that session and, ~50 min after connect, ends the stream naming the missing ack
+ * (`stream:error` → `ack class="status" type="media|text"`, mapped to a 500/badSession close).
+ * Reconnect redelivers the same stanza, so the link reports connected while receiving nothing.
+ * Returns the ack node exactly as WhatsApp Web builds it, or null when the node has no id/from.
+ * Upstream: WhiskeySockets/Baileys#2858, fix #2883.
+ */
+export function buildStatusStanzaAck(node) {
+  const attrs = (node && node.attrs) || {};
+  if (!attrs.id || !attrs.from) return null;
+  const ack = { tag: 'ack', attrs: { id: attrs.id, to: attrs.from, class: 'status' } };
+  if (attrs.type) ack.attrs.type = attrs.type;
+  if (attrs.participant) ack.attrs.participant = attrs.participant;
+  return ack;
+}
+
 export function mediaPayloadForFile({ buffer, filePath, mediaType, caption, fileName }) {
   const ext = filePath.toLowerCase().split('.').pop();
   const type = mediaType || inferMediaType(ext);

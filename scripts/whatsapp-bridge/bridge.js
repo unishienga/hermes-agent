@@ -45,6 +45,7 @@ import {
   installConsoleStamps,
   pairCloseFailure,
   buildLocationPayload,
+  buildStatusStanzaAck,
   buildTextSendPayload,
   createBoundedMessageStore,
   createQuotedMediaCache,
@@ -478,6 +479,22 @@ async function startSocket() {
       // This is enough for Baileys to complete the retry handshake.
       return { conversation: '' };
     },
+  });
+
+  // WhatsApp delivers contacts' status updates to a growing set of accounts as a top-level
+  // <status> stanza instead of <message from="status@broadcast">. Baileys registers handlers
+  // for message/call/receipt/notification only, so a <status> is never acked. The server then
+  // withholds new inbound messages on that session and, ~50 min after connect, ends the stream
+  // naming the missing ack (`stream:error` content `ack class="status" type="media|text"`),
+  // which surfaces as DisconnectReason.badSession (500). Reconnect redelivers the same unacked
+  // status, so the cycle repeats and the link reports connected while receiving nothing for
+  // hours. Ack it exactly as WhatsApp Web does (WhiskeySockets/Baileys#2858, fix #2883).
+  sock.ws.on('CB:status', (node) => {
+    const ack = buildStatusStanzaAck(node);
+    if (!ack) return;
+    sock.sendNode(ack)
+      .then(() => console.log(`📥 Acked top-level <status> stanza ${ack.attrs.id} (${ack.attrs.type || 'n/a'}) — stream stays open.`))
+      .catch((err) => console.error(`Failed to ack <status> stanza ${ack.attrs.id}: ${err?.message || err}`));
   });
 
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
