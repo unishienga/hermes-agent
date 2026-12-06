@@ -214,6 +214,13 @@ def _start_gateway_make_shutdown_signal_handler(runner, _signal_initiated_shutdo
     planned_stop_seen = [False]
 
     def shutdown_signal_handler(received_signal=None):
+        # FIRST statement, before the forensics snapshot (a few ms): cron dispatch reads this flag
+        # and must stop spawning restart-safe workers before their cgroup is torn down. A worker
+        # spawned after the signal is SIGTERMed before it can acknowledge ownership, and that death
+        # surfaces as a bogus job failure. Recorded here because this is the only place that sees
+        # the signal itself.
+        from agent.interpreter_shutdown import mark_shutdown_requested
+        mark_shutdown_requested()
         # Planned --replace takeover (sibling marked this PID): exit 0 so systemd won't revive us.
         def _takeover() -> bool:
             from gateway.status import consume_takeover_marker_for_self

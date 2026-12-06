@@ -1271,6 +1271,25 @@ def _interpreter_shutting_down(exc: Optional[BaseException] = None) -> bool:
     return interpreter_shutting_down(exc)
 
 
+def _shutdown_requested() -> bool:
+    """True once THIS process has been asked to stop, before it starts finalizing.
+
+    ``_interpreter_shutting_down`` only trips once CPython is already finalizing — too late for
+    dispatch, because a restart-safe worker spawned in that window is a child in the dying cgroup:
+    it is SIGTERMed with the parent and dies before publishing its ownership acknowledgement, and
+    the handoff waiter then reads a death-by-shutdown as ``cron external worker exited before
+    ownership acknowledgement (exit -15)`` — a job failure and an operator page for a job that
+    never ran. Measured: a systemd restart at 14:14:39Z killed five such workers across four
+    jobs; each logged ``ERROR cron.scheduler: Restart-safe cron worker dispatch failed`` and one
+    delivered ``⚠️ Cron '<name>' failed`` to the operator's chat, while the next tick ran the job
+    clean. Checked before the spawn (skip the dispatch entirely) and after a failed handoff (the
+    worker was killed by the shutdown, not by a defect).
+    """
+    from agent.interpreter_shutdown import shutdown_requested
+
+    return shutdown_requested()
+
+
 # Module override hook for tests / emergency monkeypatches.
 _hermes_home: Path | None = None
 
@@ -2692,6 +2711,15 @@ def run_one_job(
     note_cron_execution(job)
     external_owner = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER") == execution_id
     if not external_owner:
+        if _shutdown_requested():
+            # The process has been asked to stop: a worker spawned now is a child in the cgroup that
+            # is being torn down, so it dies before acknowledging ownership and the waiter reports a
+            # dispatch failure for a job that never ran — plus an operator page. Leave the occurrence
+            # unsettled and let the next healthy tick fire it.
+            logger.warning(
+                "Job '%s' not dispatched — cron dispatch is closed for process shutdown", job["id"])
+            settle_unstarted_execution(execution_id, job["id"], _OWNERSHIP_LOST_INTERRUPTED)
+            return True
         try:
             handed_off = _launch_external_cron_worker(job)
         except Exception as handoff_error:
@@ -2699,6 +2727,15 @@ def run_one_job(
             # a worker's notice. A recovered unknown execution is different:
             # its worker never committed a terminal outcome.
             post_handoff = isinstance(handoff_error, _ExternalWorkerPostHandoffError)
+            if not post_handoff and _shutdown_requested():
+                # The worker was killed by the shutdown that asked US to stop (exit -15 before its
+                # ownership acknowledgement), not by a defect in the job. Recording it as a job
+                # failure opens an incident and pages the operator for a run that never happened.
+                logger.warning(
+                    "Job '%s' handoff interrupted by process shutdown: %s",
+                    job["id"], handoff_error)
+                settle_unstarted_execution(execution_id, job["id"], _OWNERSHIP_LOST_INTERRUPTED)
+                return True
             stage = "failed after handoff" if post_handoff else "dispatch failed"
             error = f"Restart-safe cron worker {stage}: {handoff_error}"
             if post_handoff:
