@@ -182,7 +182,9 @@ def test_delivery_failure_is_terminal_not_retried_and_redacted(
     assert send.call_count == 1
     status = queue.get_status("exec-1")
     assert status is not None
-    assert status["status"] == "failed"
+    # Post-send/uncertain failures are terminal unknown and never replayed
+    # (SWAH-825: only explicit pre-send failures are retryable).
+    assert status["status"] == "unknown"
     assert "TOKEN123" not in status["error"]
     assert "token=***" in status["error"]
 
@@ -234,3 +236,121 @@ def test_same_gateway_recovers_terminalization_failure_without_resending(
     status = queue.get_status("exec-4")
     assert status["status"] == "unknown"
     assert "not retried" in status["error"]
+
+
+# ----------------------------------------------------------------- SWAH-825
+# Pre-send failures (target never resolved / transport not handed the payload)
+# are retryable with bounded backoff and the payload kept intact. Post-send
+# failures (uncertain outcome) stay terminal unknown and are never replayed.
+
+
+def test_presend_target_unresolved_is_retryable_then_delivers_once(tmp_path, monkeypatch):
+    """AC1/AC2/AC5 arm A: no-target pre-send failure -> retryable row that a
+    subsequent drain delivers exactly once, payload intact, attempts recorded."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    job = {"id": "job-fin", "name": "CAS-UK Monthly Allowance Claim"}
+    content = "Monthly finance report body — must survive retries"
+    queue.enqueue("exec-presend", job, content)
+
+    # First drain: resolver/transport reports no target (pre-send, nothing sent).
+    err = "no delivery target resolved for deliver=telegram"
+    assert queue.drain(Mock(return_value=err)) == 1
+    status = queue.get_status("exec-presend")
+    assert status["status"] == "retryable"
+    assert status["content"] == content                      # payload retained
+    assert status["attempt_count"] == 1
+    assert status["next_attempt_at"] is not None
+    assert "target unresolved" in (status["last_error"] or "").lower()
+    assert "platform not connected" in (status["last_error"] or "").lower()
+
+    # Backoff blocks immediate reclaim; force due then deliver.
+    assert queue.claim_next() is None
+    with queue._transaction() as conn:
+        conn.execute(
+            "UPDATE deliveries SET next_attempt_at=? WHERE execution_id=?",
+            (0.0, "exec-presend"),
+        )
+    send = Mock(return_value=None)
+    assert queue.drain(send) == 1
+    send.assert_called_once_with(job, content, False)         # delivered exactly once
+    assert queue.drain(send) == 0                             # no replay
+    status = queue.get_status("exec-presend")
+    assert status["status"] == "delivered"
+    assert status["content"] == ""                            # terminal rows redacted
+
+
+def test_presend_attempts_exhaust_then_fail_terminal(tmp_path, monkeypatch):
+    """AC2: bounded attempts; exhausted pre-send row terminalises as failed."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    job = {"id": "job-fin", "name": "CAS-UK Monthly Allowance Claim"}
+    queue.enqueue("exec-exhaust", job, "body")
+    err = "transport failed while resolving: ConnectError"
+    send = Mock(return_value=err)
+    for _ in range(queue.MAX_DELIVERY_ATTEMPTS + 1):
+        with queue._transaction() as conn:
+            conn.execute(
+                "UPDATE deliveries SET next_attempt_at=? WHERE execution_id=?",
+                (0.0, "exec-exhaust"),
+            )
+        queue.drain(send)
+        row = queue.get_status("exec-exhaust")
+        if row["status"] == "failed":
+            break
+    status = queue.get_status("exec-exhaust")
+    assert status["status"] == "failed"
+    assert status["attempt_count"] == queue.MAX_DELIVERY_ATTEMPTS
+    assert "transport failed while resolving" in (status["last_error"] or "").lower()
+    # exhausted row is terminal: further drains never re-send
+    calls = send.call_count
+    with queue._transaction() as conn:
+        conn.execute(
+            "UPDATE deliveries SET next_attempt_at=? WHERE execution_id=?",
+            (0.0, "exec-exhaust"),
+        )
+    queue.drain(send)
+    assert send.call_count == calls
+
+
+def test_postsend_failure_stays_unknown_never_resent(tmp_path, monkeypatch):
+    """AC1/AC5 arm B: post-send/uncertain failure stays terminal unknown and is
+    never re-sent (never-replay invariant preserved)."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    job = {"id": "job-1"}
+    queue.enqueue("exec-post", job, "brief")
+    send = Mock(return_value="send failed: platform accepted then connection dropped")
+
+    assert queue.drain(send) == 1
+    status = queue.get_status("exec-post")
+    assert status["status"] == "unknown"                      # terminal, not retryable
+    assert "send failed" in (status["error"] or "").lower()
+
+    # A subsequent drain must NOT replay the uncertain send.
+    assert queue.drain(send) == 0
+    assert send.call_count == 1
+    assert queue.get_status("exec-post")["status"] == "unknown"
+
+
+def test_postsend_exception_stays_unknown_never_resent(tmp_path, monkeypatch):
+    """AC5 arm B (exception path): a send() exception after hand-off is
+    uncertain -> unknown, never replayed."""
+    import cron.delivery_queue as queue
+
+    monkeypatch.setattr(queue, "DELIVERY_DB", tmp_path / "deliveries.db")
+    job = {"id": "job-2"}
+    queue.enqueue("exec-exc", job, "brief")
+
+    def boom(job, content, for_failure):
+        raise RuntimeError("socket reset after write")
+
+    assert queue.drain(boom) == 1
+    status = queue.get_status("exec-exc")
+    assert status["status"] == "unknown"
+    send = Mock(return_value=None)
+    assert queue.drain(send) == 0
+    send.assert_not_called()
