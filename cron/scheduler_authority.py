@@ -10,6 +10,15 @@ class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
 
 
+# A headless tick dials the owner to submit its admission. The dial is cheap and idempotent while it
+# has not completed, so it is retried; the owner's loop can be blocked for several seconds by a write
+# lock storm or a slow adapter connect, and one lost dial used to pause the job and page the operator
+# for a fire the owner never saw. The budget stays small: 1 s + 3 s of backoff over 3 attempts.
+_ADMISSION_DIAL_ATTEMPTS = 3
+_ADMISSION_DIAL_BACKOFF_S = 1.0
+_ADMISSION_DIAL_MAX_BACKOFF_S = 3.0
+
+
 def journal_path(job_id, request_id):
     from hermes_constants import get_hermes_home
     key = hashlib.sha256(json.dumps([job_id, request_id]).encode()).hexdigest()
@@ -134,8 +143,30 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            return await observe(lambda op, data: client.rpc('cron.' + op, **data))
+        # A recorded admission is the only evidence that this fire was attempted, so a transport blip
+        # on its dial (the owner's loop busy with a write lock storm or a slow adapter connect) must
+        # not be promoted to ``CronExecutionUnknown``: that pauses the schedule and pages the operator
+        # for a fire the owner never saw. Retry the DIAL only, and only for a fire whose journal
+        # already exists — a fresh fire keeps its single-dial refusal so the next tick owns the retry.
+        # Once the socket is up ``observe`` owns the attempt exactly as before, so no submit is ever
+        # issued twice.
+        from contextlib import AsyncExitStack
+        from hermes_cli.gateway_client import GatewayClientError
+        attempts = _ADMISSION_DIAL_ATTEMPTS if journal.exists() else 1
+        delay = _ADMISSION_DIAL_BACKOFF_S
+        for attempt in range(1, attempts + 1):
+            stack = AsyncExitStack()
+            try:
+                client = await stack.enter_async_context(connect_gateway())
+            except GatewayClientError:
+                await stack.aclose()
+                if attempt == attempts:
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _ADMISSION_DIAL_MAX_BACKOFF_S)
+                continue
+            async with stack:
+                return await observe(lambda op, data: client.rpc('cron.' + op, **data))
 
     try:
         if owner is not None:
