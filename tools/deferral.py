@@ -206,6 +206,44 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
         return None
 
 
+_ENTRY_NAME_KEYS = ("name", "tool", "tool_name", "recipient_name")
+_ENTRY_ARGUMENT_KEYS = ("arguments", "parameters", "args", "input")
+
+
+def _entry_tool_name(raw: dict[str, Any]) -> str:
+    """The tool name an entry names, accepting the shapes models actually emit.
+
+    The advertised shape is ``{"name": ..., "arguments": ...}``. Models also send
+    ``tool``/``tool_name``/``recipient_name`` (and OpenAI's ``{"function": {"name": ...}}``);
+    rejecting those turned one malformed entry into a blind retry loop: the error named no key,
+    so the caller re-sent the same body and the turn hard-stopped after 8 identical failures.
+    """
+    for key in _ENTRY_NAME_KEYS:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            name = value.strip()
+            return name[len("functions."):] if name.startswith("functions.") else name
+    fn = raw.get("function")
+    if isinstance(fn, dict):
+        value = fn.get("name")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        if isinstance(fn, str) and fn.strip():
+            return fn.strip()
+    return ""
+
+
+def _entry_arguments(raw: dict[str, Any]) -> Any:
+    """The arguments an entry carries, accepting ``parameters``/``args``/``input`` aliases."""
+    for key in _ENTRY_ARGUMENT_KEYS:
+        if key in raw:
+            return raw.get(key)
+    fn = raw.get("function")
+    if isinstance(fn, dict) and "arguments" in fn:
+        return fn.get("arguments")
+    return None
+
+
 def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, Any]], Optional[str]]:
     """Normalize ``tool_call`` arguments into a ``calls[]`` list of entries.
 
@@ -228,7 +266,19 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
         try:
             raw_calls = json.loads(raw_calls, strict=False)
         except json.JSONDecodeError as e:
-            return [], f"tool_call 'calls' is not valid JSON: {e}"
+            # Say WHY when the argument was cut in transit: a long calls string
+            # that ends mid-token is a truncation, not a syntax mistake, and the
+            # caller's next move (resend shorter, or use the top-level
+            # name/arguments shape) is otherwise impossible to infer.
+            truncated = e.pos >= max(0, len(raw_calls) - 1) or not raw_calls.rstrip().endswith(("}", "]"))
+            hint = (
+                f" (received {len(raw_calls)} chars ending mid-token: the calls argument was"
+                " truncated in transit. Resend a shorter payload, or pass 'name' and"
+                " 'arguments' at the top level instead of a JSON-string 'calls' envelope.)"
+                if truncated
+                else ""
+            )
+            return [], f"tool_call 'calls' is not valid JSON: {e}{hint}"
     if isinstance(raw_calls, dict):
         raw_calls = [raw_calls]
     if not isinstance(raw_calls, list) or not raw_calls:
@@ -238,12 +288,17 @@ def normalize_tool_call_entries(args: dict[str, Any]) -> tuple[list[dict[str, An
     for position, raw in enumerate(raw_calls):
         if not isinstance(raw, dict):
             return [], f"tool_call calls[{position}] must be an object with 'name' and 'arguments'"
-        name = str(raw.get("name") or "").strip()
+        name = _entry_tool_name(raw)
         if not name:
-            return [], f"tool_call calls[{position}] requires a 'name'"
+            seen = ", ".join(sorted(str(key) for key in raw)) or "none"
+            return [], (
+                f"tool_call calls[{position}] requires a 'name' (keys received: {seen}). "
+                'Send {"calls": [{"name": "<tool name from tool_search>", "arguments": {...}}]}; '
+                "'tool'/'tool_name'/'recipient_name' and 'parameters'/'input' are accepted too."
+            )
         if name in BRIDGE_TOOL_NAMES:
             return [], f"tool_call cannot invoke '{name}' (it is itself a bridge tool)"
-        raw_args = raw.get("arguments")
+        raw_args = _entry_arguments(raw)
         if raw_args is None or (isinstance(raw_args, str) and not raw_args.strip()):
             # "" / whitespace is how some OpenAI-compatible gateways spell "no arguments" for a
             # parameterless tool (#83937); the loop already treats an empty outer arguments string

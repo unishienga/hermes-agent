@@ -15,6 +15,29 @@ from __future__ import annotations
 import sys
 from typing import Optional
 
+_shutdown_requested = False
+
+
+def mark_shutdown_requested() -> bool:
+    """Record that this process has been asked to stop (SIGTERM/SIGINT/drain).
+
+    Distinct from :func:`interpreter_shutting_down`, which flips only once CPython has already
+    begun finalizing. That is far too late for work that SPAWNS A CHILD: the same SIGTERM that
+    asked us to stop kills every process in the unit's cgroup, so a worker spawned after the
+    signal dies before it can acknowledge ownership and the caller reads that death as a job
+    failure. Marking on the signal itself closes that window. Returns True on the transition.
+    """
+    global _shutdown_requested
+    if _shutdown_requested:
+        return False
+    _shutdown_requested = True
+    return True
+
+
+def shutdown_requested() -> bool:
+    """True once this process has begun shutting down (see :func:`mark_shutdown_requested`)."""
+    return _shutdown_requested or sys.is_finalizing()
+
 
 def interpreter_shutting_down(exc: Optional[BaseException] = None) -> bool:
     """True when the interpreter is finalizing. ``exc`` lets a caller treat an
