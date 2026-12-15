@@ -1,5 +1,8 @@
 """Tests for GatewayRunner._format_session_info — session config surfacing."""
 
+import json
+from pathlib import Path
+
 import pytest
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -269,4 +272,154 @@ class TestResetNoticeSessionInfo:
         assert "profile-model" in info
         assert "anthropic" in info
         assert "base-model" not in info
+
+
+class TestRoutedTierSessionInfo:
+    """A ``hermes-*`` model is a router POLICY, not a model.
+
+    The gateway points at the shienga auto-router, so the configured model is the
+    category (hermes-medium/high) and the provider is the generic ``custom``
+    router hop. The banner hid both what actually ran and who served it: this
+    class locks the resolved lines AND the degradation path, so an absent or
+    unreadable snapshot can never cost more than the old banner.
+
+    Every fixture token below is deliberately NEUTRAL: the banner must echo
+    whatever the router snapshot carries, so naming a real model or account here
+    would pin an identity into the tree (check-no-hardcoded-models) and assert the
+    routing authority of the day instead of the behaviour.
+    """
+
+    _RUNTIME = {
+        "provider": "custom",
+        "base_url": "http://127.0.0.1:19876/v1",
+        "api_key": "",
+    }
+
+    def _write_snapshot(self, tmp_path, monkeypatch, payload):
+        path = tmp_path / "resolved.json"
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        monkeypatch.setattr(
+            "gateway.router_tier_resolution._router_resolved_path", lambda: path,
+        )
+        return path
+
+    def _served_entry(self, **overrides):
+        entry = {
+            "model": "vendor-tier-model-a",
+            "provider": "vendor-account-a",
+            "executor": "vendor-account-a",
+            "executor_label": "VENDOR-ACCOUNT-A",
+        }
+        entry.update(overrides)
+        return {"resolved": {"hermes-medium": entry}}
+
+    def _info(self, runner, tmp_path, model="hermes-medium"):
+        p1, p2, p3 = _patch_info(
+            tmp_path,
+            "model:\n"
+            f"  default: {model}\n"
+            "  provider: custom\n"
+            "  context_length: 262144\n",
+            model,
+            self._RUNTIME,
+        )
+        with p1, p2, p3:
+            return runner._format_session_info()
+
+    def test_routed_tier_names_the_model_and_the_account(self, runner, tmp_path, monkeypatch):
+        """Model: hermes-medium -> vendor-tier-model-a; Provider: VENDOR-ACCOUNT-A."""
+        self._write_snapshot(tmp_path, monkeypatch, self._served_entry())
+        info = self._info(runner, tmp_path)
+        assert "hermes-medium" in info
+        assert "vendor-tier-model-a" in info
+        assert "VENDOR-ACCOUNT-A" in info
+        # ``custom`` is the router hop, not the provider that answered.
+        assert "custom" not in info
+
+    def test_account_id_used_when_no_label(self, runner, tmp_path, monkeypatch):
+        self._write_snapshot(
+            tmp_path, monkeypatch,
+            self._served_entry(executor_label=None, executor="vendor-account-a"),
+        )
+        info = self._info(runner, tmp_path)
+        assert "vendor-tier-model-a" in info
+        assert "vendor-account-a" in info
+
+    def test_provider_family_used_when_no_account(self, runner, tmp_path, monkeypatch):
+        self._write_snapshot(
+            tmp_path, monkeypatch,
+            self._served_entry(executor_label=None, executor=None, provider="vendor-family-b"),
+        )
+        info = self._info(runner, tmp_path)
+        assert "vendor-family-b" in info
+
+    def test_missing_snapshot_degrades_to_the_previous_lines(self, runner, tmp_path, monkeypatch):
+        monkeypatch.setattr(
+            "gateway.router_tier_resolution._router_resolved_path",
+            lambda: tmp_path / "absent.json",
+        )
+        info = self._info(runner, tmp_path)
+        assert "hermes-medium" in info
+        assert "custom" in info
+        assert "→" not in info
+
+    def test_unreadable_snapshot_degrades(self, runner, tmp_path, monkeypatch):
+        path = tmp_path / "resolved.json"
+        path.write_text("not: [valid", encoding="utf-8")
+        monkeypatch.setattr(
+            "gateway.router_tier_resolution._router_resolved_path", lambda: path,
+        )
+        info = self._info(runner, tmp_path)
+        assert "hermes-medium" in info
+        assert "custom" in info
+        assert "→" not in info
+
+    def test_entry_that_resolves_to_its_own_name_degrades(self, runner, tmp_path, monkeypatch):
+        """An unresolved category (model == category) must not render a fake arrow."""
+        self._write_snapshot(
+            tmp_path, monkeypatch,
+            {"resolved": {"hermes-medium": {"model": "hermes-medium", "provider": "custom"}}},
+        )
+        info = self._info(runner, tmp_path)
+        assert "→" not in info
+        assert "custom" in info
+
+    def test_unresolvable_tier_degrades(self, runner, tmp_path, monkeypatch):
+        self._write_snapshot(
+            tmp_path, monkeypatch,
+            {"resolved": {"hermes-medium": {
+                "resolution": "unresolvable",
+                "resolvable": False,
+                "cause": "vendor balance exhausted",
+            }}},
+        )
+        info = self._info(runner, tmp_path)
+        assert "→" not in info
+        assert "custom" in info
+
+    def test_non_tier_model_is_untouched(self, runner, tmp_path, monkeypatch):
+        self._write_snapshot(tmp_path, monkeypatch, self._served_entry())
+        info = self._info(runner, tmp_path, model="vendor-model-plain")
+        assert "vendor-model-plain" in info
+        assert "vendor-tier-model-a" not in info
+        assert "custom" in info
+
+    def test_helper_ignores_non_tier_models(self, tmp_path, monkeypatch):
+        """The reader is scoped to the router's tiers; anything else answers {}."""
+        self._write_snapshot(tmp_path, monkeypatch, self._served_entry())
+        from gateway.router_tier_resolution import router_resolved_for_tier
+        assert router_resolved_for_tier("auto-medium") == {}
+        assert router_resolved_for_tier("") == {}
+        assert router_resolved_for_tier("hermes-medium")["model"] == "vendor-tier-model-a"
+
+    def test_snapshot_path_follows_xdg_state_home(self, tmp_path, monkeypatch):
+        from gateway.router_tier_resolution import _router_resolved_path
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        assert _router_resolved_path() == tmp_path / "shienga" / "auto-router" / "resolved.json"
+
+    def test_snapshot_path_defaults_to_the_home_state_dir(self, monkeypatch):
+        from gateway.router_tier_resolution import _router_resolved_path
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+        expected = Path.home() / ".local" / "state" / "shienga" / "auto-router" / "resolved.json"
+        assert _router_resolved_path() == expected
 
