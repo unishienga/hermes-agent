@@ -406,13 +406,20 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=DEFAULT_MAX_F
         # The gateway is a loopback (or explicitly named) peer, never something to route through the
         # user's HTTP(S) proxy; websockets>=14 reads HTTP_PROXY/HTTPS_PROXY by default and a proxy that
         # cannot reach 127.0.0.1 turns every launch into a 10 s open timeout.
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
-                           proxy=None, **keepalive) as ws:
-            if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
-                raise GatewayClientError("Gateway protocol mismatch; update/restart required")
-            async with GatewayClient(ws) as client:
-                yield client
-    except GatewayClientError:
-        raise
+        ws = await connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size,
+                           proxy=None, **keepalive)
     except (OSError, TimeoutError) as exc:
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc
+    # Only the dial is translated. The rest of this context is the caller's own traffic: an RPC
+    # budget expiring (``rpc`` raises TimeoutError) or a local OSError while the caller works is
+    # the caller's to classify. Catching those here relabelled a 30 s ``cron.status`` wait inside
+    # cron's observe() as "Gateway connection failed" — a lost dial — and paused the job as an
+    # unverified admission while the turn was still running in the owner.
+    try:
+        if protocols and ws.subprotocol != GATEWAY_WS_PROTOCOL:
+            raise GatewayClientError("Gateway protocol mismatch; update/restart required")
+        async with GatewayClient(ws) as client:
+            yield client
+    finally:
+        with suppress(Exception):
+            await ws.close()

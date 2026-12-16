@@ -17,6 +17,11 @@ _ADMISSION_DIAL_ATTEMPTS = 3
 _ADMISSION_DIAL_BACKOFF_S = 1.0
 _ADMISSION_DIAL_MAX_BACKOFF_S = 3.0
 
+# A status poll that outruns one RPC budget is retried on the same admission (see observe): the
+# owner's loop can be blocked for longer than the 30 s default. Past this many consecutive silent
+# polls (~10 min at the default budget) the wait is abandoned as unverified for reconcile.
+_STATUS_POLLS_WITHOUT_ANSWER = 20
+
 
 def job_executes_in_gateway(job: dict) -> bool:
     """Whether *job*'s work runs inside the gateway process via ``run_canonical_job``.
@@ -140,10 +145,27 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         record['receipt'] = receipt
         await save()
         delay, progress = .1, None
+        silent_polls = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 await call('cancel', receipt)
-            state = await call('status', receipt)
+            try:
+                state = await call('status', receipt)
+            except TimeoutError:
+                # The poll is idempotent and the admission is already on disk, so an answer that
+                # outran the default RPC budget is not a verdict on the run: the owner's loop can
+                # be blocked by a write-lock storm or a slow adapter connect (measured: a
+                # ``cron.status`` answered 31 s after it was asked). Keep observing this receipt
+                # while the socket is alive; only a bounded run of silent polls is abandoned, and
+                # an unanswered fire stays unverified for reconcile, never booked failed.
+                # A dead socket still raises GatewayClientError, which remains a verdict.
+                silent_polls += 1
+                if silent_polls > _STATUS_POLLS_WITHOUT_ANSWER:
+                    raise
+                await asyncio.sleep(min(delay, 2.0))
+                delay = min(delay * 2, 2.0)
+                continue
+            silent_polls = 0
             if state.get('progress_at') not in (None, progress):
                 # The owner's agent is still working: refresh OUR ledger row (the owner's stamp is
                 # fenced to the row's owner), once per owner stamp, so the stale-claim sweep measures
