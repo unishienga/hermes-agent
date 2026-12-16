@@ -25,6 +25,7 @@ from gateway.restart import (
     DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT,
     GATEWAY_FATAL_CONFIG_EXIT_CODE,
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
+    SYSTEMD_TIMEOUT_STOP_SEC_FLOOR,
     resolve_systemd_timeout_stop_sec,
 )
 
@@ -313,7 +314,9 @@ class TestGeneratedSystemdUnits:
         monkeypatch.setattr(gateway_cli, "_get_cron_drain_timeout", lambda: 0.0)
 
         unit = gateway_cli.generate_systemd_unit(system=False)
-        assert "TimeoutStopSec=60" in unit
+        expected = resolve_systemd_timeout_stop_sec(0.0, 0.0)
+        assert f"TimeoutStopSec={expected}" in unit
+        assert expected >= SYSTEMD_TIMEOUT_STOP_SEC_FLOOR
 
     def test_restart_exit_code_is_also_declared_a_success_status(self):
         """#104251: a planned restart (gateway/restart.py's exit 75) is force-restarted
@@ -2785,8 +2788,9 @@ class TestTimeoutStopSecCoversCronFloor:
 
     resolve_cron_drain_budget() can hold the shutdown drain for
     agent.cron_drain_timeout plus CRON_DRAIN_CLEANUP_RESERVE_S on top of
-    (as a max of) the restart drain, so the unit leash is sized from
-    max(restart_drain, cron_floor) + 30 — not the restart drain alone."""
+    (as a max of) the restart drain; the whole post-drain teardown (watchdog
+    grace) also runs before systemd's SIGKILL. The unit leash is therefore
+    max(restart_drain, cron_floor) + watchdog grace + 30 headroom."""
 
     def _unit_with_config(self, tmp_path, monkeypatch, config_yaml, env=None):
         hermes = tmp_path / "home" / ".hermes"
@@ -2819,9 +2823,19 @@ class TestTimeoutStopSecCoversCronFloor:
             monkeypatch,
             "agent:\n  restart_drain_timeout: 60\n",
         )
-        # An explicit restart drain above the default cron floor keeps the old
-        # formula's result — no regression for restart-drain-dominated installs.
-        assert "TimeoutStopSec=90" in unit  # 60s drain + 30s cleanup: same as the pre-cron formula
+        # An explicit restart drain above the default cron floor is kept and the
+        # post-drain watchdog grace is added on top: 60s drain + 90s grace + 30s headroom.
+        assert "TimeoutStopSec=180" in unit  # 60s drain + 90s grace + 30s cleanup
+
+    def test_live_180s_drain_envelope_is_300(self, tmp_path, monkeypatch):
+        unit = self._unit_with_config(
+            tmp_path,
+            monkeypatch,
+            "agent:\n  restart_drain_timeout: 180\n",
+        )
+        # The 2026-12-16 SIGKILL: drain 180 + 30 headroom = 210 left no room for
+        # the post-drain teardown. Full envelope: 180 + 90 grace + 30 headroom.
+        assert "TimeoutStopSec=300" in unit
 
     def test_env_override_extends_the_leash(self, tmp_path, monkeypatch):
         unit = self._unit_with_config(

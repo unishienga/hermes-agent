@@ -32,9 +32,11 @@ from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
-# Extra leash beyond ``agent.restart_drain_timeout`` so a slow-but-progressing drain survives.
-# Matches the issue #66892 suggested hardening.
-DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S = 60.0
+# Extra leash beyond the effective ``stop()`` drain so a slow-but-progressing post-drain teardown
+# (interrupt agents, kill tool subprocesses, settle runtime state, disconnect adapters) survives.
+# Measured 2026-12-16: a late-drain-timeout teardown was still running 51s after the drain ended.
+# The generated systemd ``TimeoutStopSec`` adds this grace plus headroom on top of the drain.
+DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S = 90.0
 DEFAULT_HEARTBEAT_INTERVAL_S = 30.0
 DEFAULT_LOOP_FLOOR_TIMER_INTERVAL_S = 5.0
 DEFAULT_LOOP_WATCHDOG_INTERVAL_S = 30.0
