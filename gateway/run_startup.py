@@ -733,6 +733,15 @@ class GatewayStartupMixin:
         marker_path.unlink()
         return discarded
 
+    @staticmethod
+    def _mount_unknown_session(authority, session_id):
+        from gateway.run_startup_unknown_continue import mount_unknown_session
+        return mount_unknown_session(authority, session_id)
+
+    async def _recover_fresh_person_unknowns(self) -> int:
+        from gateway.run_startup_unknown_continue import recover_fresh_person_unknowns
+        return await recover_fresh_person_unknowns(self)
+
     async def _recover_unclean_sessions(self) -> tuple[int, int]:
         """Recover only the turns the dead process left marked: one whose reply is already in the
         transcript is owed delivery, not a new answer; any other resumes once. An unmarked session
@@ -1211,6 +1220,7 @@ class GatewayStartupMixin:
         # Recover the turns the last process left marked (in flight, or reply not yet ledgered).
         # SKIP after a clean exit — the previous process already drained.
         _clean_marker = _hermes_home / ".clean_shutdown"
+        self._unclean_boot = not _clean_marker.exists()
         if _clean_marker.exists():
             logger.info("Previous gateway exited cleanly — skipping session suspension")
             try:
@@ -1580,6 +1590,11 @@ class GatewayStartupMixin:
         # written first would get a lower row id than them for good.
         with _log_suppressed(logging.WARNING, "Pending-message recovery failed: %s"):
             recover_gateway_pending(self)
+        # Canonical unknown fences continue after adapters connect; clean shutdowns never do.
+        if getattr(self, "_unclean_boot", False):
+            continued = await self._recover_fresh_person_unknowns()
+            if continued:
+                logger.info("Auto-continued %d fresh attended unknown admission(s)", continued)
         # Auto-resume restart-interrupted sessions (ledger-answered ones were cleared above); a failed
         # auto-resume stays visible on the next user message.
         self._schedule_resume_pending_sessions()
