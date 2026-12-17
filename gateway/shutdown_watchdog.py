@@ -32,11 +32,15 @@ from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
 
-# Extra leash beyond the effective ``stop()`` drain so a slow-but-progressing post-drain teardown
-# (interrupt agents, kill tool subprocesses, settle runtime state, disconnect adapters) survives.
-# Measured 2026-12-16: a late-drain-timeout teardown was still running 51s after the drain ended.
+# Extra leash beyond the effective ``stop()`` drain so the full post-drain teardown runs inside
+# its own phase budgets before the watchdog hard-exits: signal interrupt grace, tool-subprocess
+# kill, runtime settle (TURN_SETTLE_SECONDS=45), per-agent session finalize (10) + resource
+# cleanup (30), idle-cache cleanup, then adapter disconnects. Measured 2026-12-17 00:32Z: a 20s
+# signal drain + 45s settle + one 30s cleanup already reached 110s, so a 90s grace fired mid-teardown.
 # The generated systemd ``TimeoutStopSec`` adds this grace plus headroom on top of the drain.
-DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S = 90.0
+# Post-drain phases are also clamped to the remaining leash in run_shutdown.py so the watchdog is
+# a last resort, not a routine limit.
+DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S = 120.0
 DEFAULT_HEARTBEAT_INTERVAL_S = 30.0
 DEFAULT_LOOP_FLOOR_TIMER_INTERVAL_S = 5.0
 DEFAULT_LOOP_WATCHDOG_INTERVAL_S = 30.0

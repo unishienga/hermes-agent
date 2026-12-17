@@ -54,7 +54,8 @@ class GatewaySessionEndMixin:
             logger.debug("Session reset hooks (%s) failed", kwargs.get("old_session_id"), exc_info=True)
 
     async def _finalize_session_off_loop(
-        self, *, session_id: Any, platform: str, reason: str, session_key: Optional[str] = None, **extra: Any,
+        self, *, session_id: Any, platform: str, reason: str, session_key: Optional[str] = None,
+        timeout: Optional[float] = None, **extra: Any,
     ) -> list[str]:
         """Run hermes_cli.lifecycle.finalize_session off-loop, bounded; on timeout the worker is left alone.
         ``session_key`` lets an unscoped caller (shutdown) enter the owning profile's scope: plugin
@@ -67,15 +68,16 @@ class GatewaySessionEndMixin:
             messages.extend(session_end_messages(
                 finalize_session(session_id=session_id, platform=platform, reason=reason, **extra)))
 
+        budget = self._FINALIZE_TIMEOUT_S if timeout is None else max(0.0, min(self._FINALIZE_TIMEOUT_S, timeout))
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(self._run_release_in_profile_scope, _call, (), session_key),
-                timeout=self._FINALIZE_TIMEOUT_S,
+                timeout=budget,
             )
         except TimeoutError:
             logger.warning(
-                "Session finalize hooks (%s, reason=%s) exceeded %ss; proceeding without blocking the event loop "
-                "(the worker thread is left to finish on its own).", session_id, reason, self._FINALIZE_TIMEOUT_S,
+                "Session finalize hooks (%s, reason=%s) exceeded %.1fs; proceeding without blocking the event loop "
+                "(the worker thread is left to finish on its own).", session_id, reason, budget,
             )
         except Exception:
             logger.debug("Session finalize hooks (%s, reason=%s) failed", session_id, reason, exc_info=True)

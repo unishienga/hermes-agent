@@ -106,37 +106,50 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
                     timeout, label,
                 )
 
-    async def _bounded_adapter_teardown(self, adapter, platform, *, profile: Optional[str] = None) -> None:
+    async def _bounded_adapter_teardown(
+        self, adapter, platform, *, profile: Optional[str] = None, timeout: Optional[float] = None
+    ) -> None:
         """Tear down one adapter on the shutdown path with bounded awaits (never raises). Unbounded,
         a half-dead transport stalls past systemd's ``TimeoutStopSec``; the SIGKILL skips ``atexit``
         PID-file cleanup and the next start dies with "PID file race lost".
 
         Both ``cancel_background_tasks()`` and ``disconnect()`` can block indefinitely when a platform's
         network state is half-dead (e.g. a wedged Feishu/Lark WebSocket thread waiting on I/O). See #14128.
+        ``timeout`` (optional) caps BOTH steps together from the caller's remaining shutdown leash.
         """
-        timeout = self._adapter_disconnect_timeout_secs()
+        default_timeout = self._adapter_disconnect_timeout_secs()
         suffix = f" (profile: {profile})" if profile else ""
+        if timeout is not None and timeout <= 0.0:
+            # Zero would make _await_adapter_cleanup_with_timeout await unbounded (its <=0 branch
+            # means "no bound"), so an exhausted leash skips the wait and lets process exit close it.
+            logger.warning("✗ %s adapter teardown skipped — shutdown budget exhausted%s", platform.value, suffix)
+            return
         started_at = time.monotonic()
+        cancel_timeout = default_timeout if timeout is None else max(0.0, min(default_timeout, timeout))
         try:
-            if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), timeout):
+            if not await self._await_adapter_cleanup_with_timeout(adapter.cancel_background_tasks(), cancel_timeout):
                 logger.warning(
                     "✗ %s background-task cancel timed out after %.1fs - forcing continue%s",
-                    platform.value, timeout, suffix,
+                    platform.value, cancel_timeout, suffix,
                 )
         except Exception as e:
             logger.debug("✗ %s background-task cancel error%s: %s", platform.value, suffix, e)
+        if timeout is None:
+            disconnect_timeout = default_timeout
+        else:
+            disconnect_timeout = max(0.0, min(default_timeout, timeout - (time.monotonic() - started_at)))
         with _log_suppressed(
             logging.ERROR, "✗ %s disconnect error after %.2fs%s: %s",
             platform.value, time.monotonic() - started_at, suffix,
         ):
-            if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), timeout):
+            if await self._await_adapter_cleanup_with_timeout(adapter.disconnect(), disconnect_timeout):
                 logger.info(
                     "✓ %s disconnected (%.2fs)%s", platform.value, time.monotonic() - started_at, suffix,
                 )
             else:
                 logger.warning(
                     "✗ %s disconnect timed out after %.1fs - forcing continue%s",
-                    platform.value, timeout, suffix,
+                    platform.value, disconnect_timeout, suffix,
                 )
 
     @staticmethod

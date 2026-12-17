@@ -2824,18 +2824,18 @@ class TestTimeoutStopSecCoversCronFloor:
             "agent:\n  restart_drain_timeout: 60\n",
         )
         # An explicit restart drain above the default cron floor is kept and the
-        # post-drain watchdog grace is added on top: 60s drain + 90s grace + 30s headroom.
-        assert "TimeoutStopSec=180" in unit  # 60s drain + 90s grace + 30s cleanup
+        # post-drain watchdog grace is added on top: 60s drain + 120s grace + 30s headroom.
+        assert "TimeoutStopSec=210" in unit  # 60s drain + 120s grace + 30s cleanup
 
-    def test_live_180s_drain_envelope_is_300(self, tmp_path, monkeypatch):
+    def test_live_180s_drain_envelope_is_330(self, tmp_path, monkeypatch):
         unit = self._unit_with_config(
             tmp_path,
             monkeypatch,
             "agent:\n  restart_drain_timeout: 180\n",
         )
         # The 2026-12-16 SIGKILL: drain 180 + 30 headroom = 210 left no room for
-        # the post-drain teardown. Full envelope: 180 + 90 grace + 30 headroom.
-        assert "TimeoutStopSec=300" in unit
+        # the post-drain teardown. Full envelope: 180 + 120 grace + 30 headroom.
+        assert "TimeoutStopSec=330" in unit
 
     def test_env_override_extends_the_leash(self, tmp_path, monkeypatch):
         unit = self._unit_with_config(

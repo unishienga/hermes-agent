@@ -169,6 +169,22 @@ def _delivery_target_key(platform_value: str, chat_id, thread_id, *, profile: Op
     return _notice_target_key(platform_value, chat_id, thread_id)
 
 
+def _shutdown_remaining_budget(runner: object, ctx: Any, reserve: float = 0.0) -> Optional[float]:
+    """Seconds left before the shutdown watchdog's own hard-exit, less *reserve*.
+
+    Returns ``None`` when the runner exposes no watchdog configuration (minimal test doubles):
+    callers then keep their unbounded defaults instead of skipping the teardown. Post-drain
+    phases clamp their per-phase timeouts to this so a slow (not wedged) phase cannot consume
+    the whole leash and let the watchdog kill the process mid-teardown.
+    """
+    try:
+        leash = _effective_watchdog_leash(runner)
+        elapsed = ctx.elapsed()
+    except Exception:
+        return None
+    return max(0.0, leash - elapsed - reserve)
+
+
 def _effective_watchdog_leash(runner: object) -> float:
     """Thread-watchdog leash for the stop in progress: effective drain + grace, clamped under
     launchd's live ``ExitTimeOut`` minus the dump margin. Lives here (not in gateway.restart)
@@ -1143,14 +1159,24 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 from gateway.shutdown_flush import flush_agent_history_to_file
                 flush_agent_history_to_file(getattr(agent, "session_id", None), _session_messages)
 
-    async def _finalize_shutdown_agents(self, active_agents: dict[str, Any]) -> None:
+    async def _finalize_shutdown_agents(
+        self, active_agents: dict[str, Any], *, budget: Optional[float] = None
+    ) -> None:
+        _loop = asyncio.get_running_loop()
+        _deadline = None if budget is None else _loop.time() + max(0.0, budget)
         for session_key, agent in active_agents.items():
             self._flush_agent_transcript_at_shutdown(agent)
+            _remaining = None if _deadline is None else max(0.0, _deadline - _loop.time())
+            if _remaining is not None and _remaining <= 0.0:
+                logger.warning(
+                    "Shutdown budget exhausted before finalizing %s; leaving its hooks for recovery", session_key
+                )
+                return
             # Off-loop + bounded: plugin on_session_finalize hooks can do arbitrary synchronous work
             # (e.g. a full-session trace export) — same hang class as the memory provider below.
             messages = await self._finalize_session_off_loop(
                 session_id=getattr(agent, "session_id", None), platform="gateway", reason="shutdown",
-                session_key=session_key,
+                session_key=session_key, timeout=_remaining,
             )
             try:  # adapters are still connected here (teardown runs after this loop)
                 await self._deliver_session_end_messages(messages, session_key=session_key)
@@ -1158,7 +1184,16 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 logger.debug("Session-end plugin message delivery failed for %s", session_key, exc_info=True)
             # Off-loop + bounded: a wedged memory provider here used to hang the whole shutdown so
             # SIGTERM never completed.
-            await self._cleanup_agent_resources_off_loop(agent, context="shutdown finalize", session_key=session_key)
+            _remaining = None if _deadline is None else max(0.0, _deadline - _loop.time())
+            if _remaining is not None and _remaining <= 0.0:
+                logger.warning(
+                    "Shutdown budget exhausted before agent resource cleanup for %s; leaving it for recovery",
+                    session_key,
+                )
+                return
+            await self._cleanup_agent_resources_off_loop(
+                agent, context="shutdown finalize", session_key=session_key, timeout=_remaining
+            )
 
     def _should_emit_long_running_notification(
         self, session_key: Optional[str], agent: Any, executor_task: Optional[Any],
@@ -1205,6 +1240,7 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
 
     async def _cleanup_agent_resources_off_loop(
         self, agent: Any, *, context: str = "", session_key: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> None:
         """Run _cleanup_agent_resources in a worker thread, bounded; on timeout the worker is left alone.
 
@@ -1220,17 +1256,18 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
             with suppress(Exception):
                 agent._end_session_on_close = False
         ctx_label = f" ({context})" if context else ""
+        budget = self._CLEANUP_TIMEOUT_S if timeout is None else max(0.0, min(self._CLEANUP_TIMEOUT_S, timeout))
         try:
             await asyncio.wait_for(
                 self._run_housekeeping_in_executor(
                     self._run_release_in_profile_scope, self._cleanup_agent_resources, (agent,), session_key,
                 ),
-                timeout=self._CLEANUP_TIMEOUT_S,
+                timeout=budget,
             )
         except TimeoutError:
             logger.warning(
-                "Agent resource cleanup%s exceeded %ss; proceeding without blocking the event loop (the worker "
-                "thread is left to finish on its own). (#53175)", ctx_label, self._CLEANUP_TIMEOUT_S,
+                "Agent resource cleanup%s exceeded %.1fs; proceeding without blocking the event loop (the worker "
+                "thread is left to finish on its own). (#53175)", ctx_label, budget,
             )
         except Exception as cleanup_exc:
             logger.warning("Agent resource cleanup%s failed: %s (#53175)", ctx_label, cleanup_exc)
@@ -1828,7 +1865,10 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
         if self._restart_requested and self._restart_detached:
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
-        await self._finalize_shutdown_agents(ctx.active_agents)
+        # Keep this phase inside the watchdog leash: a slow finalize/cleanup must not let the
+        # watchdog force-exit mid-teardown. Leave a reserve for adapter disconnect + DB close.
+        _phase_budget = _shutdown_remaining_budget(self, ctx, reserve=12.0)
+        await self._finalize_shutdown_agents(ctx.active_agents, budget=_phase_budget)
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
         _cache_lock = getattr(self, "_agent_cache_lock", None)
         _cache = getattr(self, "_agent_cache", None)
@@ -1837,22 +1877,32 @@ class GatewayShutdownMixin(GatewaySessionEndMixin, GatewayHomeShutdownNoticeMixi
                 _idle_agents = list(_cache.items())
                 _cache.clear()
             for _key, _entry in _idle_agents:
+                _remaining = _shutdown_remaining_budget(self, ctx, reserve=12.0)
+                if _remaining is not None and _remaining <= 0.0:
+                    logger.warning(
+                        "Shutdown budget exhausted before idle-cache cleanup for %s; leaving it for recovery", _key
+                    )
+                    break
                 # Bounded + off-loop: a wedged memory provider here once made SIGTERM hang forever.
                 await self._cleanup_agent_resources_off_loop(
                     _entry[0] if isinstance(_entry, tuple) else _entry, context="shutdown idle-cache",
-                    session_key=_key,
+                    session_key=_key, timeout=_remaining,
                 )
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
             await cancel_completion_batches()
         for platform, adapter in list(self.adapters.items()):
-            await self._bounded_adapter_teardown(adapter, platform)
+            await self._bounded_adapter_teardown(
+                adapter, platform, timeout=_shutdown_remaining_budget(self, ctx, reserve=8.0)
+            )
         # Disconnect secondary-profile adapters (multiplex mode).
         _profile_adapters = getattr(self, "_profile_adapters", {})
         for _prof, _amap in list(_profile_adapters.items()):
             for platform, adapter in list(_amap.items()):
-                await self._bounded_adapter_teardown(adapter, platform, profile=_prof)
+                await self._bounded_adapter_teardown(
+                    adapter, platform, profile=_prof, timeout=_shutdown_remaining_budget(self, ctx, reserve=8.0)
+                )
             _amap.clear()
         _profile_adapters.clear()
         logger.info("Shutdown phase: all adapters disconnected at +%.2fs", ctx.elapsed())
