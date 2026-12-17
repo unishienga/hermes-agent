@@ -93,9 +93,38 @@ async def _webhook_head(authority, _actor, _ref):
     return row.admission_id
 
 
+async def _person_unknown_then_end(tmp_path, monkeypatch, executed):
+    """A person's claimed head fenced ``unknown`` with a queued follower, then the session ends."""
+    store, runner = _runner(tmp_path, monkeypatch, executed)
+    db = store.persistence
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id='gw10')
+    seed_session(db, 's', 'telegram')
+    first = await initialize_session_authority(runner, profile_id='p', instance_id='owner-1')
+    first.sessions['s'] = LiveSession(source, 's')
+    ref = SessionRef('p', 's')
+    actor = AuthorityConnection(first, Peer(), {'user_id': 'human'}).actor
+    first._schedule = lambda ref: None
+    receipt = await first.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
+    follower = await first.submit(actor, Submission('follower', ref, {'text': 'FOLLOWER'}, 'queue'))
+    claimed = db.admissions.claim(epoch=first.epoch, session_id='s')
+    assert claimed.admission_id == receipt.admission_id
+    seed_messages(db, 's', {'role': 'user', 'content': 'HEAD'})
+    db.sessions.end('s', 'compression')
+    return store, runner, db, receipt.admission_id, follower.admission_id
+
+
 async def _person_head(authority, actor, ref):
     receipt = await authority.submit(actor, Submission('head', ref, {'text': 'HEAD'}, 'queue'))
     return receipt.admission_id
+
+
+async def _a2a_head(authority, _actor, _ref):
+    row, _created = authority.persistence.admissions.admit(
+        epoch=authority.epoch, principal_id='messaging:[null,"a2a","peer-1",null,"ip:127.0.0.1"]',
+        session_id='s', request_id='a2a-1', payload={
+            'text': 'HEAD', 'native_text_v1': {
+                'source': {'platform': 'a2a', 'chat_id': 'peer-1'}, 'provenance': {'platform': 'a2a'}}})
+    return row.admission_id
 
 
 def _statuses(db):
@@ -103,8 +132,8 @@ def _statuses(db):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head],
-                         ids=['local_automation_v1', 'cron', 'webhook_delivery'])
+@pytest.mark.parametrize('admit_head', [_automation_head, _cron_head, _webhook_head, _a2a_head],
+                         ids=['local_automation_v1', 'cron', 'webhook_delivery', 'a2a'])
 async def test_unknown_automation_settles_interrupted_and_fifo_moves_on(tmp_path, monkeypatch, caplog, admit_head):
     executed = []
     with caplog.at_level(logging.WARNING):
@@ -143,6 +172,42 @@ async def test_a_persons_unknown_turn_still_pauses_the_fifo(tmp_path, monkeypatc
         await async_wait_until(lambda: live.task is not None and live.task.done(), what='drain paused')
         assert executed == []
         assert _statuses(authority.persistence)[follower_id] == ('queued', None)
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_ended_session_unknown_stays_quiet_for_resume_then_retires_after_retention(tmp_path, monkeypatch, caplog):
+    monkeypatch.delenv('HERMES_UNKNOWN_ENDED_RETENTION_HOURS', raising=False)
+    store, _runner_obj, db, head_id, follower_id = await _person_unknown_then_end(tmp_path, monkeypatch, [])
+    try:
+        with caplog.at_level(logging.INFO):
+            second = await initialize_session_authority(_runner_obj, profile_id='p', instance_id='owner-2')
+        assert 'remains unknown_execution' not in caplog.text
+        assert _statuses(db)[head_id] == ('unknown', None)
+        assert _statuses(db)[follower_id] == ('queued', None)
+        assert 'kept quiet for /resume' in caplog.text
+        from gateway.session_unattended_unknown import settle_recovered_unattended
+        monkeypatch.setenv('HERMES_UNKNOWN_ENDED_RETENTION_HOURS', '0')
+        assert settle_recovered_unattended(db, second.epoch) == 1
+        statuses = _statuses(db)
+        assert statuses[head_id] == ('terminal', 'interrupted')
+        assert statuses[follower_id][0] == 'terminal'
+    finally:
+        store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_boot_retires_old_ended_session_unknown_and_cancels_followers(tmp_path, monkeypatch, caplog):
+    monkeypatch.setenv('HERMES_UNKNOWN_ENDED_RETENTION_HOURS', '0')
+    store, runner, db, head_id, follower_id = await _person_unknown_then_end(tmp_path, monkeypatch, [])
+    try:
+        with caplog.at_level(logging.WARNING):
+            await initialize_session_authority(runner, profile_id='p', instance_id='owner-2')
+        assert 'remains unknown_execution' not in caplog.text
+        statuses = _statuses(db)
+        assert statuses[head_id] == ('terminal', 'interrupted')
+        assert statuses[follower_id][0] == 'terminal'
     finally:
         store.close_all_db_handles()
 
