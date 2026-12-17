@@ -2,8 +2,11 @@
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class CronExecutionUnknown(RuntimeError):
@@ -21,6 +24,15 @@ _ADMISSION_DIAL_MAX_BACKOFF_S = 3.0
 # owner's loop can be blocked for longer than the 30 s default. Past this many consecutive silent
 # polls (~10 min at the default budget) the wait is abandoned as unverified for reconcile.
 _STATUS_POLLS_WITHOUT_ANSWER = 20
+
+# The owner that a worker observes can be RESTARTED mid-fire (a forced restart, the liveness
+# watchdog). Its socket dies with GatewayClientError, but the receipt is already on disk and the
+# SAME admission is observable on the next owner, so a dead socket after the receipt is not a
+# verdict on the run: re-dial and keep observing, never re-submit. Past this window (or on a
+# returned owner refusal) the fire is abandoned as unverified for reconcile, never booked failed.
+_RECONNECT_WINDOW_S = 600.0
+_RECONNECT_BACKOFF_S = 1.0
+_RECONNECT_MAX_BACKOFF_S = 10.0
 
 
 def job_executes_in_gateway(job: dict) -> bool:
@@ -118,13 +130,63 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         await asyncio.to_thread(write_journal)
 
     async def observe(call):
+        connections = {'stack': None}
+        try:
+            return await observe_inner(call, connections)
+        finally:
+            stack, connections['stack'] = connections['stack'], None
+            if stack is not None:
+                await stack.aclose()
+
+    async def observe_inner(call, connections):
         nonlocal attempted
+        from contextlib import AsyncExitStack
+        from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
         attempted = True
         await save()
+        reconnect_deadline = None
+        reconnect_delay = _RECONNECT_BACKOFF_S
+
+        async def close_reconnect():
+            stack, connections['stack'] = connections['stack'], None
+            if stack is not None:
+                await stack.aclose()
+
+        async def reattach(exc):
+            """Transport loss after the receipt was written: re-dial the gateway owner and keep
+            observing the SAME admission. The in-process owner path and a returned owner refusal
+            (``GatewayRPCError``) stay verdicts; only a dead gateway socket is re-dialled, and only
+            while the reconnect window is open (closed, the fire stays unverified for reconcile)."""
+            nonlocal call, reconnect_deadline, reconnect_delay
+            if owner is not None or isinstance(exc, GatewayRPCError):
+                raise exc
+            loop = asyncio.get_running_loop()
+            if reconnect_deadline is None:
+                reconnect_deadline = loop.time() + _RECONNECT_WINDOW_S
+                logger.warning('Cron %s: owner socket lost while observing execution %s (%s); '
+                               're-dialling the same receipt', job['id'], request_id, exc)
+            while True:
+                if loop.time() >= reconnect_deadline:
+                    raise exc
+                await close_reconnect()
+                stack = AsyncExitStack()
+                try:
+                    client = await stack.enter_async_context(connect_gateway())
+                except GatewayClientError:
+                    await stack.aclose()
+                    await asyncio.sleep(reconnect_delay)
+                    reconnect_delay = min(reconnect_delay * 2, _RECONNECT_MAX_BACKOFF_S)
+                    continue
+                connections['stack'] = stack
+                call = lambda op, data, _client=client: _client.rpc('cron.' + op, **data)
+                reconnect_delay = _RECONNECT_BACKOFF_S
+                logger.info('Cron %s: reattached to the gateway owner; still observing execution %s',
+                            job['id'], request_id)
+                return
+
         try:
             receipt = await call('submit', params)
         except Exception as exc:
-            from hermes_cli.gateway_client import GatewayRPCError
             # A returned owner exception is definite; a transport disconnect is not. Even an
             # owner error after commit must retain the admitted identity, so verify its absence.
             if owner is not None or isinstance(exc, GatewayRPCError):
@@ -148,9 +210,18 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         silent_polls = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                await call('cancel', receipt)
+                try:
+                    await call('cancel', receipt)
+                except GatewayClientError as exc:
+                    await reattach(exc)
             try:
                 state = await call('status', receipt)
+            except GatewayClientError as exc:
+                # The owner socket died (a gateway restart). The receipt is on disk and the poll
+                # is idempotent, so re-dial and keep observing the SAME admission rather than
+                # abandoning the fire as unverified while the next owner can still settle it.
+                await reattach(exc)
+                continue
             except TimeoutError:
                 # The poll is idempotent and the admission is already on disk, so an answer that
                 # outran the default RPC budget is not a verdict on the run: the owner's loop can
@@ -158,7 +229,7 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
                 # ``cron.status`` answered 31 s after it was asked). Keep observing this receipt
                 # while the socket is alive; only a bounded run of silent polls is abandoned, and
                 # an unanswered fire stays unverified for reconcile, never booked failed.
-                # A dead socket still raises GatewayClientError, which remains a verdict.
+                # A dead socket raises GatewayClientError, which is re-dialled above.
                 silent_polls += 1
                 if silent_polls > _STATUS_POLLS_WITHOUT_ANSWER:
                     raise
