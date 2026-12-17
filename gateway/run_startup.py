@@ -638,10 +638,17 @@ class GatewayStartupMixin:
             return 0
         scheduled = 0
         for entry in candidates:
-            # Canonical admissions own restart decisions, including unknown pauses.
-            # Legacy synthetic resume must not race their restored FIFO.
+            # Canonical admissions own restart decisions, including unknown pauses.  Resolve this
+            # first so a retained store that cannot answer fails closed before any other check.
             from gateway.session_authorities import all_authorities, holds_admission
-            if any(holds_admission(authority, entry.session_id) for authority in all_authorities(self)):
+            canonical_authority = next(
+                (authority for authority in all_authorities(self)
+                 if holds_admission(authority, entry.session_id)),
+                None,
+            )
+            if canonical_authority is not None and getattr(canonical_authority, "retiring", False):
+                # A parked profile's retained store cannot answer: fail closed before any other
+                # check instead of letting its entry reach a resume path.
                 continue
             # Epoch math: the marker was stamped naive-local by the previous process, possibly
             # on the other side of a DST change; wall-clock subtraction is off by the shift.
@@ -660,6 +667,31 @@ class GatewayStartupMixin:
                 )
                 continue
             if not self._resume_owner_authorized(entry.session_key, source):
+                continue
+            if canonical_authority is not None:
+                # Canonical admissions own their FIFO, including a clean-shutdown interruption.
+                # The legacy synthetic event must keep skipping them; enqueue through the
+                # authority instead so the restored FIFO owns the continuation and exactly one
+                # durable admission carries it.
+                inflight = getattr(self, "_canonical_resume_inflight", None)
+                if inflight is None:
+                    inflight = self._canonical_resume_inflight = {}
+                if entry.session_key in inflight:
+                    continue
+                from gateway.run_startup_clean_resume import continue_clean_canonical_resume
+                task = self._retain_background_task(
+                    asyncio.create_task(
+                        continue_clean_canonical_resume(self, entry, canonical_authority, adapter)
+                    )
+                )
+                inflight[entry.session_key] = task
+                task.add_done_callback(lambda _t, key=entry.session_key: inflight.pop(key, None))
+                if getattr(self, "_startup_restore_in_progress", False):
+                    tasks = getattr(self, "_startup_restore_tasks", None)
+                    if tasks is None:
+                        tasks = self._startup_restore_tasks = []
+                    tasks.append(task)
+                scheduled += 1
                 continue
             # Claim the slot *before* spawning so an inbound message arriving before the task's first
             # await queues instead of building a duplicate AIAgent.
