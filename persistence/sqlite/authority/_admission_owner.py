@@ -199,14 +199,7 @@ def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, 
                 'display_kind': FAILED_TURN_DISPLAY_KIND}
     if display_metadata:
         boundary['display_metadata'] = display_metadata
-    try:
-        _append_messages_in_transaction(holder, conn, target, [boundary])
-    except Exception as exc:
-        if notice is not None or type(exc).__name__ != 'CompressionSessionClosedError':
-            raise
-        # A closed compression chain has no continuation to carry the boundary and no later turn can
-        # merge this tail; a silent discard (notice=None) still resolves instead of refusing forever.
-        return False
+    _append_messages_in_transaction(holder, conn, target, [boundary])
     return True
 
 

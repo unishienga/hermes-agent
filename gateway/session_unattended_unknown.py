@@ -99,7 +99,7 @@ def _unattended_unknown(records):
     return [row for row in map(admission_row, records) if row['status'] == 'unknown' and is_unattended(row)]
 
 
-def _retire_ended_unknowns(store, epoch, rows, notice) -> int:
+def _retire_ended_unknowns(store, epoch, rows) -> int:
     """Retire person's unknown heads (and their queued followers) on abandoned ended sessions."""
     from gateway.session_ingress_media import release_admission_media
     from persistence.core.errors import AuthorityRefusal
@@ -111,8 +111,10 @@ def _retire_ended_unknowns(store, epoch, rows, notice) -> int:
         resolved = 0
         for row in session_rows:
             try:
+                # Do not write a failed-turn boundary into a live compression continuation: this
+                # session is ended and its followers are cancelled below, so no turn can merge the input.
                 store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
-                                                 generation=row['generation'], notice=notice)
+                                                 generation=row['generation'], close_boundary=False)
             except AuthorityRefusal as exc:
                 logger.warning('Stale unknown admission %s on ended session %s left unknown: %s',
                                row['admission_id'], session_id, exc.reason)
@@ -191,9 +193,8 @@ def settle_recovered_unattended(store, epoch) -> int:
         logger.info('Lost automation admission %s on session %s settled interrupted (not replayed)',
                     row['admission_id'], row['target_session_id'])
     if stale_ended:
-        # An ended session already told the person (/new); a notice on a compression-closed
-        # transcript would be refused, so retire silently like /discard does.
-        settled += _retire_ended_unknowns(store, epoch, stale_ended, None)
+        # An ended session already told the person (/new); retire silently without a transcript write.
+        settled += _retire_ended_unknowns(store, epoch, stale_ended)
     return settled
 
 

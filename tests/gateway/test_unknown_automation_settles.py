@@ -187,12 +187,15 @@ async def test_ended_session_unknown_stays_quiet_for_resume_then_retires_after_r
         assert _statuses(db)[head_id] == ('unknown', None)
         assert _statuses(db)[follower_id] == ('queued', None)
         assert 'kept quiet for /resume' in caplog.text
+        before = transcript_rows(db, 's')
         from gateway.session_unattended_unknown import settle_recovered_unattended
         monkeypatch.setenv('HERMES_UNKNOWN_ENDED_RETENTION_HOURS', '0')
         assert settle_recovered_unattended(db, second.epoch) == 1
         statuses = _statuses(db)
         assert statuses[head_id] == ('terminal', 'interrupted')
         assert statuses[follower_id][0] == 'terminal'
+        # Retiring an ended session must not write a failed-turn boundary into its transcript.
+        assert transcript_rows(db, 's') == before
     finally:
         store.close_all_db_handles()
 
