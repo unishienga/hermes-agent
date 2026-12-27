@@ -67,6 +67,12 @@ CRON_DRAIN_CLEANUP_RESERVE_S = 10.0
 # See #94759.
 SYSTEMD_STOP_HEADROOM_S = 30.0
 SYSTEMD_TIMEOUT_STOP_SEC_FLOOR = 60.0
+# Signal-driven stops (systemd SIGTERM, bootout, kill) drain for at most this long before
+# interrupting the remaining turns. `restart_drain_timeout` can be minutes; a supervisor stop
+# cannot carry a long drain plus the post-drain teardown, and turns interrupted here are
+# resumable (`resume_pending`, plus the unclean-boot auto-continue recovery). In-band restarts
+# (SIGUSR1 / explicit `stop(restart=True)`) keep the configured drain unchanged.
+MAX_SIGNAL_STOP_DRAIN_S = 20.0
 
 # launchd is the one supervisor whose stop budget the gateway cannot size:
 # ``ExitTimeOut`` lives in the plist, and the per-user (gui) domain CLAMPS
@@ -203,6 +209,7 @@ def effective_stop_drain_timeout(runner: object) -> float:
     drain = getattr(runner, "_restart_drain_timeout", DEFAULT_GATEWAY_RESTART_DRAIN_TIMEOUT)
     if not getattr(runner, "_stop_requested_by_signal", False):
         return drain
+    drain = min(_seconds(drain), MAX_SIGNAL_STOP_DRAIN_S)
     return resolve_launchd_capped_drain(drain, getattr(runner, "_launchd_exit_timeout_s", None))
 
 
@@ -361,19 +368,26 @@ def resolve_cron_drain_budget(
 
 def resolve_systemd_timeout_stop_sec(
     drain_timeout: float, cron_drain_timeout: float = DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, *,
-    cleanup_reserve_s: float = CRON_DRAIN_CLEANUP_RESERVE_S, headroom_s: float = SYSTEMD_STOP_HEADROOM_S,
-    floor_s: float = SYSTEMD_TIMEOUT_STOP_SEC_FLOOR,
+    cleanup_reserve_s: float = CRON_DRAIN_CLEANUP_RESERVE_S, grace_s: float | None = None,
+    headroom_s: float = SYSTEMD_STOP_HEADROOM_S, floor_s: float = SYSTEMD_TIMEOUT_STOP_SEC_FLOOR,
 ) -> int:
-    """Seconds systemd ``TimeoutStopSec`` must cover: the stop path may first wait
-    ``cron_drain_timeout`` + ``cleanup_reserve_s`` for cron and api_server work, so sizing from the chat drain
-    alone lets systemd SIGKILL an in-budget drain.  A zero cron timeout is an opt-out.
+    """Seconds systemd ``TimeoutStopSec`` must cover the WHOLE stop envelope.
+
+    The drain budget (cron ``+ cleanup_reserve_s`` when a cron floor applies, else the chat
+    drain), then the shutdown watchdog's post-drain grace — interrupt the remaining agents, kill
+    tool subprocesses, settle runtime state, disconnect adapters — and only then the supervisor
+    headroom. Sizing from the drain alone SIGKILLs the gateway mid-teardown after a drain timeout
+    (measured: 180s drain + 30s headroom vs >30s cleanup). A zero cron timeout is an opt-out.
 
     ``restart_drain_timeout`` is only the chat-turn interrupt budget (default 0). See #94759.
     """
     drain = _seconds(drain_timeout)
     cron = _seconds(cron_drain_timeout)
     cron_budget = (cron + _seconds(cleanup_reserve_s)) if cron > 0.0 else 0.0
-    return int(max(_seconds(floor_s), max(drain, cron_budget) + _seconds(headroom_s)))
+    if grace_s is None:
+        from gateway.shutdown_watchdog import DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S
+        grace_s = DEFAULT_SHUTDOWN_WATCHDOG_GRACE_S
+    return int(max(_seconds(floor_s), max(drain, cron_budget) + _seconds(grace_s) + _seconds(headroom_s)))
 
 
 def resolve_restart_exit_wait_budget(

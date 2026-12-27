@@ -286,6 +286,27 @@ def is_row_rejection(exc: BaseException) -> bool:
     return isinstance(exc, (TypeError, ValueError, AttributeError, OverflowError))
 
 
+def _is_orphaned_session_spool(exc: BaseException, persistence, session_id: str) -> bool:
+    """True when a transcript replay failed the session foreign key because that session row is gone.
+
+    A constraint failure is normally retryable because it can be session-wide, but a missing parent
+    session can never appear later; holding its spool files back replays the same failure every boot.
+    """
+    if isinstance(exc, PersistenceError) and isinstance(exc.__cause__, sqlite3.Error):
+        exc = exc.__cause__
+    if not isinstance(exc, sqlite3.IntegrityError) or "foreign key constraint" not in str(exc).lower():
+        return False
+    sessions = getattr(persistence, "sessions", None)
+    getter = getattr(sessions, "get", None) if sessions is not None else None
+    if getter is None:
+        return False
+    try:
+        return getter(session_id) is None
+    except Exception as check_exc:  # health: allow BLE001 -- an unreadable store stays retryable
+        logger.debug("Could not check whether session %s exists for spool %s: %s", session_id, exc, check_exc)
+        return False
+
+
 def _remove_replayed(path: Path, session_id: str) -> None:
     """Delete a spool file whose row was just written. If it cannot be deleted, this process never
     replays it again, and replay goes on with the files after it, which are still older than any
@@ -466,7 +487,9 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
             del fields["session_id"]
             persistence.messages.append(spooled_sid, NewMessage(**fields))
         except Exception as exc:
-            if is_row_rejection(exc):  # no retry can write it, so it must not hold the session back
+            if (is_row_rejection(exc)
+                    or _is_orphaned_session_spool(exc, persistence, spooled_sid)):
+                # No retry can write it, so it must not hold the session back.
                 _quarantine_spool_file(path, spooled_sid, exc)
                 return False
             # Same contract as drain_transcript_spool: stop this session's replay on the first failure

@@ -90,7 +90,7 @@ class _FakeGateway:
     async def _run_in_executor_with_context(self, func, *args):
         return func(*args)
 
-    async def _cleanup_agent_resources_off_loop(self, agent, *, context=""):
+    async def _cleanup_agent_resources_off_loop(self, agent, *, context="", timeout=None):
         self._cleanup_agent_resources(agent)
 
     async def _notify_active_sessions_of_shutdown(self):
@@ -102,7 +102,7 @@ class _FakeGateway:
     async def _drain_active_agents(self, timeout, cron_timeout=None):
         return {}, False
 
-    async def _finalize_shutdown_agents(self, agents):
+    async def _finalize_shutdown_agents(self, agents, *, budget=None):
         pass
 
     def _cleanup_agent_resources(self, agent):
@@ -220,7 +220,7 @@ def _arm_api(gw):
         def active_agent_work_count(self):
             return 1
 
-    async def _teardown(adapter, platform, *, profile=None):
+    async def _teardown(adapter, platform, *, profile=None, timeout=None):
         pass  # the run keeps going on the default executor after the transport is torn down
 
     gw.adapters[Platform.API_SERVER] = _ApiAdapter()

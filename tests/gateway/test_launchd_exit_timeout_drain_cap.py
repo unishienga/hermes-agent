@@ -95,13 +95,16 @@ def _runner(*, drain: float, launchd: float | None, by_signal: bool):
     )
 
 
-def test_effective_drain_capped_only_for_signal_stops_under_launchd():
+def test_effective_drain_capped_for_signal_stops_and_launchd():
     signal_stop = _runner(drain=180.0, launchd=60.0, by_signal=True)
-    assert effective_stop_drain_timeout(signal_stop) == 50.0
-    # In-band restart (SIGUSR1 → after-turn → stop()) is not launchd-timed.
+    # Signal-driven stops drain for at most MAX_SIGNAL_STOP_DRAIN_S, then launchd's cap applies.
+    assert effective_stop_drain_timeout(signal_stop) == 20.0
+    # In-band restart (SIGUSR1 → after-turn → stop()) is not signal-timed: configured drain stands.
     assert effective_stop_drain_timeout(_runner(drain=180.0, launchd=60.0, by_signal=False)) == 180.0
-    # Not launchd-owned (systemd, s6, foreground): configured drain stands.
-    assert effective_stop_drain_timeout(_runner(drain=180.0, launchd=None, by_signal=True)) == 180.0
+    # Not launchd-owned (systemd, s6, foreground): the short signal cap still applies.
+    assert effective_stop_drain_timeout(_runner(drain=180.0, launchd=None, by_signal=True)) == 20.0
+    # A short configured drain is never extended by the cap.
+    assert effective_stop_drain_timeout(_runner(drain=5.0, launchd=None, by_signal=True)) == 5.0
     # The thread watchdog (drain + grace) must also fire before launchd's SIGKILL.
     leash = resolve_shutdown_watchdog_delay(effective_stop_drain_timeout(signal_stop))
     assert effective_stop_watchdog_delay(signal_stop, leash) < 60.0 < leash
@@ -121,4 +124,4 @@ def test_sigterm_handler_marks_stop_as_signal_driven_unless_planned_takeover(mon
     runner.stop = lambda: asyncio.sleep(0)
     run_mod._start_gateway_make_shutdown_signal_handler(runner, [False])(signal.SIGTERM)
     assert runner._stop_requested_by_signal is (not takeover)
-    assert effective_stop_drain_timeout(runner) == (180.0 if takeover else 50.0)
+    assert effective_stop_drain_timeout(runner) == (180.0 if takeover else 20.0)

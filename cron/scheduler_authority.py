@@ -2,12 +2,37 @@
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 
 class CronExecutionUnknown(RuntimeError):
     """The owner may have accepted this fire; never book it as failed or re-fire."""
+
+# A headless tick dials the owner to submit its admission. The dial is cheap and idempotent while it
+# has not completed, so it is retried; the owner's loop can be blocked for several seconds by a write
+# lock storm or a slow adapter connect, and one lost dial used to pause the job and page the operator
+# for a fire the owner never saw. The budget stays small: 1 s + 3 s of backoff over 3 attempts.
+_ADMISSION_DIAL_ATTEMPTS = 3
+_ADMISSION_DIAL_BACKOFF_S = 1.0
+_ADMISSION_DIAL_MAX_BACKOFF_S = 3.0
+
+# A status poll that outruns one RPC budget is retried on the same admission (see observe): the
+# owner's loop can be blocked for longer than the 30 s default. Past this many consecutive silent
+# polls (~10 min at the default budget) the wait is abandoned as unverified for reconcile.
+_STATUS_POLLS_WITHOUT_ANSWER = 20
+
+# The owner that a worker observes can be RESTARTED mid-fire (a forced restart, the liveness
+# watchdog). Its socket dies with GatewayClientError, but the receipt is already on disk and the
+# SAME admission is observable on the next owner, so a dead socket after the receipt is not a
+# verdict on the run: re-dial and keep observing, never re-submit. Past this window (or on a
+# returned owner refusal) the fire is abandoned as unverified for reconcile, never booked failed.
+_RECONNECT_WINDOW_S = 600.0
+_RECONNECT_BACKOFF_S = 1.0
+_RECONNECT_MAX_BACKOFF_S = 10.0
 
 
 def job_executes_in_gateway(job: dict) -> bool:
@@ -119,45 +144,119 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
         return early
 
     async def observe(call):
+        connections = {'stack': None}
+        try:
+            return await observe_inner(call, connections)
+        finally:
+            stack, connections['stack'] = connections['stack'], None
+            if stack is not None:
+                await stack.aclose()
+
+    async def observe_inner(call, connections):
         nonlocal attempted
+        from contextlib import AsyncExitStack
+        from hermes_cli.gateway_client import GatewayClientError, GatewayRPCError
         if booked is not None:
             state = await call('recover', params)
             if state['status'] == 'missing':
                 return tuple(record.get('refusal') or booked)
-            return await poll(call, {'session_id': state['session_id'], 'admission_id': state['admission_id']})
-        attempted = True
-        await save()
-        try:
-            receipt = await call('submit', params)
-        except Exception as exc:
-            from hermes_cli.gateway_client import GatewayRPCError
-            # A returned owner exception is definite; a transport disconnect is not. Even an
-            # owner error after commit must retain the admitted identity, so verify its absence.
-            if owner is not None or isinstance(exc, GatewayRPCError):
-                state = await call('recover', params)
-                if state['status'] == 'missing':
-                    error = f'{error_type_name(exc)}: {exc}'
-                    result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
-                    record['refusal'] = result
-                    record['job'] = dict(job)
-                    await save()
-                    return tuple(result)
-                if state['status'] not in {'queued', 'started', 'terminal'}:
+            receipt = {'session_id': state['session_id'], 'admission_id': state['admission_id']}
+        else:
+            attempted = True
+            await save()
+            try:
+                receipt = await call('submit', params)
+            except Exception as exc:
+                # A returned owner exception is definite; a transport disconnect is not. Even an
+                # owner error after commit must retain the admitted identity, so verify its absence.
+                if owner is not None or isinstance(exc, GatewayRPCError):
+                    state = await call('recover', params)
+                    if state['status'] == 'missing':
+                        error = f'{error_type_name(exc)}: {exc}'
+                        result = [False, f'# Cron Job: {job["id"]} (FAILED)\n\n{error}\n', '', error]
+                        record['refusal'] = result
+                        record['job'] = dict(job)
+                        await save()
+                        return tuple(result)
+                    if state['status'] not in {'queued', 'started', 'terminal'}:
+                        raise
+                    # Admitted before the answer was lost: observe it through the recovered receipt.
+                    receipt = {'session_id': state['session_id'], 'admission_id': state['admission_id']}
+                else:
                     raise
-                # Admitted before the answer was lost: observe it through the recovered receipt.
-                receipt = {'session_id': state['session_id'], 'admission_id': state['admission_id']}
-            else:
-                raise
-        record['receipt'] = receipt
-        await save()
-        return await poll(call, receipt)
+            record['receipt'] = receipt
+            await save()
+        reconnect_deadline = None
+        reconnect_delay = _RECONNECT_BACKOFF_S
 
-    async def poll(call, receipt):
+        async def close_reconnect():
+            stack, connections['stack'] = connections['stack'], None
+            if stack is not None:
+                await stack.aclose()
+
+        async def reattach(exc):
+            """Transport loss after the receipt was written: re-dial the gateway owner and keep
+            observing the SAME admission. The in-process owner path and a returned owner refusal
+            (``GatewayRPCError``) stay verdicts; only a dead gateway socket is re-dialled, and only
+            while the reconnect window is open (closed, the fire stays unverified for reconcile)."""
+            nonlocal call, reconnect_deadline, reconnect_delay
+            if owner is not None or isinstance(exc, GatewayRPCError):
+                raise exc
+            loop = asyncio.get_running_loop()
+            if reconnect_deadline is None:
+                reconnect_deadline = loop.time() + _RECONNECT_WINDOW_S
+                logger.warning('Cron %s: owner socket lost while observing execution %s (%s); '
+                               're-dialling the same receipt', job['id'], request_id, exc)
+            while True:
+                if loop.time() >= reconnect_deadline:
+                    raise exc
+                await close_reconnect()
+                stack = AsyncExitStack()
+                try:
+                    client = await stack.enter_async_context(connect_gateway())
+                except GatewayClientError:
+                    await stack.aclose()
+                    await asyncio.sleep(reconnect_delay)
+                    reconnect_delay = min(reconnect_delay * 2, _RECONNECT_MAX_BACKOFF_S)
+                    continue
+                connections['stack'] = stack
+                call = lambda op, data, _client=client: _client.rpc('cron.' + op, **data)
+                reconnect_delay = _RECONNECT_BACKOFF_S
+                logger.info('Cron %s: reattached to the gateway owner; still observing execution %s',
+                            job['id'], request_id)
+                return
+
         delay, progress = .1, None
+        silent_polls = 0
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                await call('cancel', receipt)
-            state = await call('status', receipt)
+                try:
+                    await call('cancel', receipt)
+                except GatewayClientError as exc:
+                    await reattach(exc)
+            try:
+                state = await call('status', receipt)
+            except GatewayClientError as exc:
+                # The owner socket died (a gateway restart). The receipt is on disk and the poll
+                # is idempotent, so re-dial and keep observing the SAME admission rather than
+                # abandoning the fire as unverified while the next owner can still settle it.
+                await reattach(exc)
+                continue
+            except TimeoutError:
+                # The poll is idempotent and the admission is already on disk, so an answer that
+                # outran the default RPC budget is not a verdict on the run: the owner's loop can
+                # be blocked by a write-lock storm or a slow adapter connect (measured: a
+                # ``cron.status`` answered 31 s after it was asked). Keep observing this receipt
+                # while the socket is alive; only a bounded run of silent polls is abandoned, and
+                # an unanswered fire stays unverified for reconcile, never booked failed.
+                # A dead socket raises GatewayClientError, which is re-dialled above.
+                silent_polls += 1
+                if silent_polls > _STATUS_POLLS_WITHOUT_ANSWER:
+                    raise
+                await asyncio.sleep(min(delay, 2.0))
+                delay = min(delay * 2, 2.0)
+                continue
+            silent_polls = 0
             if state.get('progress_at') not in (None, progress):
                 # The owner's agent is still working: refresh OUR ledger row (the owner's stamp is
                 # fenced to the row's owner), once per owner stamp, so the stale-claim sweep measures
@@ -176,25 +275,47 @@ def run_canonical_job(job, *, extra_prompt=None, cancel_event=None, execution_id
             delay = min(delay * 2, 2.0)
 
     async def remote():
-        async with connect_gateway() as client:
-            async def call(op, data):
-                return await client.rpc('cron.' + op, **data)
-            if pregate is not None and not attempted and booked is None:
-                # Negotiated on the connection that will receive the submission: an owner that does
-                # not affirm it reads forwarded output would run the gates again, so it gets none.
-                # A fresh nonce in a marker beside this journal; an owner that echoes it reads this journal.
-                marker, nonce = journal.with_suffix('.pregate'), uuid.uuid4().hex
-                marker.parent.mkdir(parents=True, exist_ok=True)
-                marker.write_text(nonce, encoding='utf-8')
-                try:
-                    probe = await call('recover', params)
-                finally:
-                    marker.unlink(missing_ok=True)
-                if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
-                    early = gate(await asyncio.to_thread(pregate))
-                    if early is not None:
-                        return tuple(early)
-            return await observe(call)
+        # A recorded admission is the only evidence that this fire was attempted, so a transport blip
+        # on its dial (the owner's loop busy with a write lock storm or a slow adapter connect) must
+        # not be promoted to ``CronExecutionUnknown``: that pauses the schedule and pages the operator
+        # for a fire the owner never saw. Retry the DIAL only, and only for a fire whose journal
+        # already exists -- a fresh fire keeps its single-dial refusal so the next tick owns the retry.
+        # Once the socket is up ``observe`` owns the attempt exactly as before, so no submit is ever
+        # issued twice.
+        from contextlib import AsyncExitStack
+        from hermes_cli.gateway_client import GatewayClientError
+        attempts = _ADMISSION_DIAL_ATTEMPTS if journal.exists() else 1
+        delay = _ADMISSION_DIAL_BACKOFF_S
+        for attempt in range(1, attempts + 1):
+            stack = AsyncExitStack()
+            try:
+                client = await stack.enter_async_context(connect_gateway())
+            except GatewayClientError:
+                await stack.aclose()
+                if attempt == attempts:
+                    raise
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _ADMISSION_DIAL_MAX_BACKOFF_S)
+                continue
+            async with stack:
+                async def call(op, data):
+                    return await client.rpc('cron.' + op, **data)
+                if pregate is not None and not attempted and booked is None:
+                    # Negotiated on the connection that will receive the submission: an owner that does
+                    # not affirm it reads forwarded output would run the gates again, so it gets none.
+                    # A fresh nonce in a marker beside this journal; an owner that echoes it reads this journal.
+                    marker, nonce = journal.with_suffix('.pregate'), uuid.uuid4().hex
+                    marker.parent.mkdir(parents=True, exist_ok=True)
+                    marker.write_text(nonce, encoding='utf-8')
+                    try:
+                        probe = await call('recover', params)
+                    finally:
+                        marker.unlink(missing_ok=True)
+                    if probe.get('status') == 'missing' and probe.get('consumes_prepared') == nonce:
+                        early = gate(await asyncio.to_thread(pregate))
+                        if early is not None:
+                            return tuple(early)
+                return await observe(call)
 
     try:
         if owner is not None:

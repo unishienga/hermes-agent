@@ -330,6 +330,34 @@ def test_a_poisoned_spool_row_does_not_stop_later_live_rows(flush_dir, tmp_path,
         db.close()
 
 
+def test_missing_session_fk_spool_is_quarantined_not_replayed_every_boot(flush_dir, tmp_path, make_store, boot_db):
+    """A transcript spool whose session row is gone can never replay; quarantine it once instead of
+    failing the same FOREIGN KEY every boot while holding its files back."""
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        path = _write_spool(flush_dir, "pending-aaa.json", "gone-session",
+                            {"role": "user", "content": "lost"}, ts=100, seq=0)
+        boot_db(db)
+        store = make_store(db)
+
+        assert _boot(store) == 0
+        assert not path.exists()
+        assert flush_dir.joinpath(path.name + QUARANTINE_SUFFIX).exists()
+        assert _boot(store) == 0  # the quarantined file is not retried
+    finally:
+        db.close()
+
+
+def test_fk_constraint_with_a_live_session_stays_retryable():
+    from gateway.shutdown_flush import _is_orphaned_session_spool
+    missing = SimpleNamespace(sessions=SimpleNamespace(get=lambda _sid: None))
+    present = SimpleNamespace(sessions=SimpleNamespace(get=lambda _sid: SimpleNamespace(ended_at=None)))
+    constraint = sqlite3.IntegrityError("FOREIGN KEY constraint failed")
+    assert _is_orphaned_session_spool(constraint, missing, "gone-session")
+    assert not _is_orphaned_session_spool(constraint, present, "live-session")
+    assert not _is_orphaned_session_spool(sqlite3.OperationalError("database is locked"), missing, "gone-session")
+
+
 def test_a_row_the_database_rejects_is_quarantined_not_retried(flush_dir, make_store, boot_db):
     """No retry can write a row the database refuses on its own values, so at boot and in the
     live drain it is moved aside instead of holding back the session's later rows."""

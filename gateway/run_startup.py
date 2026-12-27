@@ -643,7 +643,9 @@ class GatewayStartupMixin:
         deferred pass over an already-selected list, collecting the resume tasks it starts."""
         if candidates is None and (candidates := self._resume_pending_candidates(platform)) is None:
             return 0
-        from gateway.run import _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window
+        from gateway.run import (
+            _AGENT_PENDING_SENTINEL, _auto_continue_freshness_window, _is_fresh_gateway_interruption,
+        )
         from gateway.run_restored_delivery import resumable, resume_interruption_token
         window = _auto_continue_freshness_window()
         # One claim per interruption per process: resume_pending outlives a failed resume, so each
@@ -662,6 +664,62 @@ class GatewayStartupMixin:
             if getattr(self, "_startup_restore_in_progress", False):  # the restore gate waits for it and its turns
                 self._startup_restore_tasks = [*(getattr(self, "_startup_restore_tasks", None) or []), task]
         scheduled = 0
+        # Canonical admissions own restart decisions, including unknown pauses: resumable() skips
+        # them so the legacy synthetic event cannot race their restored FIFO.  Resolve the authority
+        # first so a retained store that cannot answer fails closed before any other check, then
+        # continue a fresh clean-shutdown interruption through the authority instead.
+        from gateway.session_authorities import all_authorities, holds_admission
+        for entry in candidates:
+            if claims.get(entry.session_key) == resume_interruption_token(entry):
+                continue
+            canonical_authority = next(
+                (authority for authority in all_authorities(self)
+                 if holds_admission(authority, entry.session_id)),
+                None,
+            )
+            if canonical_authority is None or getattr(canonical_authority, "retiring", False):
+                continue
+            if started is not None:
+                live = self.session_store.lookup_by_session_key(entry.session_key)
+                if live is None or live.session_id != entry.session_id or not live.resume_pending or live.suspended:
+                    continue
+            # Epoch math: the marker was stamped naive-local by the previous process, possibly on the
+            # other side of a DST change; wall-clock subtraction is off by the shift.
+            marker = entry.last_resume_marked_at or entry.updated_at
+            if not _is_fresh_gateway_interruption(marker, window_secs=window):
+                continue
+            # Already being resumed (e.g. scheduled at startup, still in-flight) — no second turn.
+            if self._is_session_running(entry.session_key):
+                continue
+            source = self._restored_source(entry)
+            adapter = self._delivery_adapter_for(source)
+            if adapter is None:
+                logger.debug(
+                    "Skipping auto-resume for %s: adapter not ready for %s", entry.session_key,
+                    getattr(source.platform, "value", source.platform),
+                )
+                continue
+            if not self._resume_owner_authorized(entry.session_key, source):
+                continue
+            inflight = getattr(self, "_canonical_resume_inflight", None)
+            if inflight is None:
+                inflight = self._canonical_resume_inflight = {}
+            if entry.session_key in inflight:
+                continue
+            from gateway.run_startup_clean_resume import continue_clean_canonical_resume
+            task = self._retain_background_task(
+                asyncio.create_task(
+                    continue_clean_canonical_resume(self, entry, canonical_authority, adapter)
+                )
+            )
+            inflight[entry.session_key] = task
+            task.add_done_callback(lambda _t, key=entry.session_key: inflight.pop(key, None))
+            if getattr(self, "_startup_restore_in_progress", False):
+                tasks = getattr(self, "_startup_restore_tasks", None)
+                if tasks is None:
+                    tasks = self._startup_restore_tasks = []
+                tasks.append(task)
+            scheduled += 1
         for entry, (source, adapter) in ready:
             if not self._resume_owner_authorized(entry.session_key, source):
                 continue
