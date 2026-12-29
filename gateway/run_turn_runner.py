@@ -49,8 +49,13 @@ logger = logging.getLogger("gateway.run")
 
 
 async def run_turn_stream_consumer(stream_consumer_holder: list, task_id: str | None) -> None:
-    """Wait up to 10s for run_sync's consumer; bind the task ID in the stream's separate context."""
-    for _ in range(200):
+    """Wait for run_sync's consumer, then bind the task ID in the stream's separate context.
+
+    The wait has no time cap: the consumer is created only after the turn's session load and model
+    resolution, which for a long-history profile exceeds any fixed budget (a fixed cap leaves the
+    consumer with no drain task, so every reply lands as one unstreamed final). The turn cancels
+    this task when it ends without a consumer."""
+    while True:
         if (consumer := stream_consumer_holder[0]) is not None:
             with bind_terminal_task(task_id):
                 await consumer.run()
