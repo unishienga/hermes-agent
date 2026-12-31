@@ -157,7 +157,7 @@ def _failure_streak_nudge(job: dict) -> str:
         return ""
     job_ref = job.get("name") or job.get("id") or "this job"
     return (
-        f"\nThis job has failed {streak} runs in a row — worth a review. "
+        f"\n\n⚠️ **{streak} failures in a row** — worth a review. "
         f"Fix its prompt/config, or pause it with `hermes cron pause {job_ref}` "
         "(resume/remove also available) to stop the noise."
     )
@@ -317,7 +317,7 @@ def _summarize_cron_failure_for_delivery(job: dict, error: str | None) -> str:
         if skew is not None:
             boot_rev, disk_rev = skew
             message += (
-                f" Likely cause: the gateway is running stale code (booted "
+                f"\n\n**Likely cause:** the gateway is running stale code (booted "
                 f"on {boot_rev}, disk is at {disk_rev}) — run "
                 "`hermes gateway restart` to fix it."
             )

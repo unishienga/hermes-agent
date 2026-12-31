@@ -1850,7 +1850,10 @@ def _deliver_result(
     user_cfg = None
     with contextlib.suppress(Exception):
         user_cfg = _sched.load_config()
-    wrap_response = _should_wrap_cron_response(job, user_cfg)
+    # A failure notice renders its own alert block ("⚠️ Cron failed — …" / "⛔ Cron did not run — …"),
+    # so the "Cronjob Response:" header and the stop/manage footer would only repeat the job name and
+    # bury the alert. Wrap success output only.
+    wrap_response = not for_failure and _should_wrap_cron_response(job, user_cfg)
     # Mark live sends FINAL so the platform pushes them (Telegram "important" mode mutes otherwise).
     notify_delivery = _cron_delivery_notify_enabled(user_cfg)
     # Targets acked with NO evidence (bare SendResult(success=True) — Slack/Matrix/Mattermost);
@@ -1858,13 +1861,14 @@ def _deliver_result(
     unverified_targets: list = []
     if wrap_response:
         task_name = job.get("name", job["id"])
+        # Structured for a chat reader (Telegram renders standard markdown): the header line
+        # keeps the literal "Cronjob Response: " prefix that reply-quoting keys on, the name and
+        # id are set off in bold/code, and the footer is a quiet italic line.
         delivery_content = (
-            f"Cronjob Response: {task_name}\n"
-            f"(job_id: {job.get('id', '')})\n"
-            f"-------------\n\n"
+            f"Cronjob Response: **{task_name}**\n"
+            f"`job {job.get('id', '')}`\n\n"
             f"{content}\n\n"
-            "To stop or manage this job, send me a new message "
-            f"(e.g. \"stop reminder {task_name}\")."
+            f"_To stop or manage this job, send me a new message (e.g. \"stop reminder {task_name}\")._"
         )
     else:
         delivery_content = content

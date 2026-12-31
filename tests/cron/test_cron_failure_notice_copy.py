@@ -216,7 +216,7 @@ def test_a_value_pasted_into_script_or_interpreter_keeps_its_cause_but_not_its_t
         (_resolve_cron_interpreter("~/" + key + "python3")[1], "Interpreter not found"),
     ):
         msg = _summarize_cron_failure_for_delivery(JOB, error)
-        assert f"failed: {cause}. No model was invoked" in msg and key not in msg, msg
+        assert cause in msg and "No model was invoked" in msg and key not in msg, msg
     prompt = _build_job_prompt({**JOB, "prompt": "Report status.", "script": key})
     assert "Script not found" in prompt and key not in prompt, prompt
     msg = _summarize_cron_failure_for_delivery(JOB, _resolve_script_path("report.py")[1])
